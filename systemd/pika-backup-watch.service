@@ -1,0 +1,13 @@
+[Unit]
+Description=Check that Pika Backup makes its backups
+
+[Service]
+Type=oneshot
+# Pika writes its history several times in a row. Waiting 3 seconds joins these writes into one
+# check and stays below systemd's limit of 5 starts in 10 seconds.
+ExecStartPre=/usr/bin/env sleep 3
+ExecStart=%h/.local/bin/pika-backup-watch
+Nice=10
+# Keep the script's own lines in the journal, but not "Starting" and "Finished" every 2 minutes.
+SyslogLevel=notice
+LogLevelMax=notice

@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+# pika-backup-watch: desktop warnings when Pika Backup should back up but doesn't.
+#
+# Runs every 2 minutes and whenever Pika writes its history (see systemd/). Each run reads Pika's
+# two files, backup.json (your backups and schedules) and history.json (past runs), and reports:
+#
+#   failed       the newest run failed, or was aborted for an unexpected reason
+#   stuck        a run is marked as running, but borg hasn't worked for GRACE_MIN minutes
+#   not started  a backup is due, the computer is on power and the drive is connected,
+#                but Pika hasn't started one
+#   overdue      no complete backup for one schedule interval plus a day; repeated daily
+#
+# It never writes to Pika's files. The one thing it does to Pika: when a crash or reboot left a run
+# marked as running, it starts Pika in the background (without a window), because only the Pika app
+# clears that mark and Pika's scheduler starts nothing while it is set.
+#
+# Usage: pika-backup-watch          check once
+#        pika-backup-watch --test   show a sample warning
+# Settings: ~/.config/pika-backup-watch.conf (see README.md)
+
+set -euo pipefail
+
+# --- Settings (override them in the config file) ----------------------------------------------
+GRACE_MIN=5         # minutes a problem must last; Pika needs about one minute to start a backup
+SLOW_GRACE_MIN=20   # same for daily and slower schedules: Pika first waits for 10 minutes of use
+OVERDUE_HOURS=''    # empty: schedule interval + 24 hours
+NOTIFY_COMMAND=''   # empty: notify-send; otherwise a program that gets title and text
+PIKA_DIR=''         # empty: found automatically (distribution package or Flatpak)
+
+config_home=${XDG_CONFIG_HOME:-$HOME/.config}
+if [[ -f $config_home/pika-backup-watch.conf ]]; then
+  # shellcheck source=/dev/null
+  source "$config_home/pika-backup-watch.conf"
+fi
+
+APP=org.gnome.World.PikaBackup
+MAX_GAP_SEC=300     # a longer pause between two checks means the computer slept or was off
+STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/pika-backup-watch
+NOW=${PIKA_WATCH_NOW:-$(date +%s)}                         # replaced by tests/test.sh
+DISK_DIR=${PIKA_WATCH_DISK_DIR:-/dev/disk/by-uuid}         # replaced by tests/test.sh
+# Aborts that need no warning: by you, by Pika's own rules, or a cleared left-over mark.
+EXPECTED_ABORTS=' User OnBattery MeteredConnection LeftRunning '
+
+# --- Helpers ----------------------------------------------------------------------------------
+log() { printf '%s\n' "$*"; }   # goes to the journal: journalctl --user -u pika-backup-watch
+
+warn() { # title text: fails when the popup couldn't be shown, so the next check tries again
+  local text=${2//[<>&]/ }      # notification areas may read these characters as formatting
+  log "WARNING: $1 | $text"
+  if [[ -n $NOTIFY_COMMAND ]]; then
+    "$NOTIFY_COMMAND" "$1" "$text" && return 0
+  else
+    # "critical" keeps the popup on screen until you close it
+    notify-send -a "Pika Backup Watch" -i dialog-warning -u critical "$1" "$text" && return 0
+  fi
+  log "the warning could not be shown; trying again at the next check"
+  return 1
+}
+
+to_epoch() { if [[ -n $1 ]]; then date -d "$1" +%s; else echo 0; fi; }
+pretty() { if [[ -n $1 ]]; then date -d "$1" '+%Y-%m-%d %H:%M'; else echo never; fi; }
+ago() { # seconds as "26 hours" or "3 days"
+  local hours=$(($1 / 3600))
+  if ((hours == 1)); then echo "1 hour"
+  elif ((hours < 48)); then echo "$hours hours"
+  else echo "$((hours / 24)) days"; fi
+}
+
+on_battery() { # same source as Pika; no answer (for example a desktop PC) counts as "on power"
+  [[ $(busctl get-property org.freedesktop.UPower /org/freedesktop/UPower \
+    org.freedesktop.UPower OnBattery 2>/dev/null) == "b true" ]]
+}
+borg_running() { pgrep -u "$(id -u)" -x borg >/dev/null; }
+app_running() { # no answer counts as "running", so Pika is never started by mistake
+  [[ $(busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus \
+    NameHasOwner s "$APP" 2>/dev/null) != "b false" ]]
+}
+start_app() { # in the background, the way Pika's own scheduler does it
+  busctl --user --timeout=25 call "$APP.Api" "/${APP//.//}/Api" \
+    org.freedesktop.DBus.Peer Ping >/dev/null 2>&1
+}
+
+interval_hours() { # the longest time between two backups; 0 = unknown schedule
+  case $1 in
+  Hourly) echo 1 ;; Daily) echo 24 ;; Weekly) echo 168 ;; Monthly) echo 744 ;; *) echo 0 ;;
+  esac
+}
+
+if [[ ${1:-} == --test ]]; then
+  warn "Test: no backup for 3 days" "This is how a warning looks. Your backups were not checked."
+  exit
+elif (($#)); then
+  echo "usage: pika-backup-watch [--test]" >&2
+  exit 2
+fi
+
+# --- Find and read Pika's files ---------------------------------------------------------------
+mkdir -p "$STATE_DIR"
+exec 9>"$STATE_DIR/lock"
+flock -w 60 9 || exit 0   # another check is still running
+
+if [[ -z $PIKA_DIR ]]; then   # with both installed, the one that ran last
+  for dir in "$config_home/pika-backup" "$HOME/.var/app/$APP/config/pika-backup"; do
+    [[ -f $dir/backup.json ]] || continue
+    [[ -z $PIKA_DIR || $dir/history.json -nt $PIKA_DIR/history.json ]] && PIKA_DIR=$dir
+  done
+fi
+[[ -n $PIKA_DIR && -f $PIKA_DIR/backup.json ]] || { log "no Pika Backup settings found"; exit 0; }
+history=$PIKA_DIR/history.json
+[[ -f $history ]] || history=/dev/null   # no backup ran yet
+
+# One line per backup, fields separated by the character \x1f. Pika lists the newest run first.
+read_pika() {
+  [[ $history == /dev/null || -s $history ]] || return 1
+  jq -r --slurpfile history "$history" '
+    def kind: .outcome | if type == "object" then keys[0] else tostring end;
+    def reason: .outcome | if type == "object" then .[keys[0]] else . end
+      | if type == "object" then (.message // .text // keys[0] // "") else . end;
+    def last_error: [.messages[]? | .. | objects | .message? // empty | tostring] | last // "";
+    ($history[0] // {}) as $all
+    | .[]
+    | ($all[.id] // {}) as $h
+    | ($h.run // []) as $runs
+    | ($runs[0] // null) as $newest
+    | [ .id, .repo.type,
+        (if .repo.type == "Local" and .repo.removable then .repo.volume_uuid else null end),
+        (.repo.type == "Local" and .repo.uri == null),
+        (.schedule.enabled // false),
+        (.schedule.frequency | if type == "object" then keys[0] else . end),
+        (.schedule.settings.run_on_battery // false),
+        $h.running.start,
+        $newest.end,
+        (if $newest then ($newest | kind) else null end),
+        (if $newest then ($newest | reason) else null end),
+        (if $newest then ($newest | last_error) else null end),
+        ($h.last_completed.end // ([$runs[] | select(kind == "Completed")][0].end)) ]
+    | map(. // "" | tostring | gsub("[\n\t\u001f]"; " ")) | join("\u001f")
+  ' "$PIKA_DIR/backup.json"
+}
+
+# Pika replaces its files while this script reads them, so one unreadable read is normal. Three in
+# a row, or a format this script doesn't know, means it can't watch your backups any more.
+problem=''
+if configs=$(read_pika); then
+  while IFS=$'\x1f' read -r id type _ _ scheduled frequency _ start end _ _ _ completed; do
+    [[ -n $id ]] || continue
+    for time in "$start" "$end" "$completed"; do
+      to_epoch "$time" >/dev/null 2>&1 || problem="unknown time format '$time'"
+    done
+    if [[ $id == */* || ($type != Local && $type != Remote) ]] ||
+      [[ $scheduled == true && $(interval_hours "$frequency") == 0 ]]; then
+      problem="unknown repository type '$type' or schedule '$frequency'"
+    fi
+  done <<<"$configs"
+else
+  problem="backup.json or history.json is not readable"
+fi
+unreadable=$STATE_DIR/unreadable
+if [[ -n $problem ]]; then
+  count=$(($(cat "$unreadable" 2>/dev/null || echo 0) + 1))
+  log "$problem ($count. time)"
+  if ((count == 3)); then
+    warn "Backups are not being watched" "Pika Backup Watch can't read Pika's files: $problem. Perhaps a Pika update changed them." ||
+      count=2
+  fi
+  echo "$count" >"$unreadable"
+  exit 0
+fi
+rm -f "$unreadable"
+[[ -n $configs ]] || exit 0
+
+power=1
+on_battery && power=0
+
+# --- Check each backup ------------------------------------------------------------------------
+while IFS=$'\x1f' read -r id type uuid local_disk scheduled frequency battery_ok running_start \
+  newest_end newest_kind newest_reason newest_error completed_end; do
+
+  # What earlier checks saw and already reported, as "name=value" lines
+  state_file=$STATE_DIR/$id.state
+  first_check=1
+  declare -A st=()
+  if [[ -f $state_file ]]; then
+    first_check=0
+    while IFS='=' read -r key value; do [[ -n $key ]] && st[$key]=$value; done <"$state_file"
+  fi
+
+  # After sleep or a restart, Pika gets its grace time again
+  if ((NOW - ${st[last_check]:-0} > MAX_GAP_SEC)); then
+    st[ready_since]='' st[no_borg_since]=''
+  fi
+  st[last_check]=$NOW
+
+  drive=1
+  [[ -z $uuid || -e $DISK_DIR/$uuid ]] || drive=0
+  power_ok=$power
+  [[ $battery_ok == true ]] && power_ok=1
+  interval=$(interval_hours "$frequency")
+  ((first_check)) && st[seen_end]=$newest_end   # don't report old failures after the installation
+
+  if ((power_ok && drive)); then
+    [[ -n ${st[ready_since]:-} ]] || st[ready_since]=$NOW
+
+    # failed
+    if [[ -n $newest_end && $newest_end != "${st[seen_end]:-}" ]]; then
+      if [[ $newest_kind == Completed ]] ||
+        [[ $newest_kind == Aborted && $EXPECTED_ABORTS == *" $newest_reason "* ]]; then
+        st[seen_end]=$newest_end
+      else
+        detail=${newest_error:-$newest_reason}
+        [[ $newest_kind == Aborted ]] && detail="stopped early ($newest_reason)"
+        warn "Backup failed" "$(pretty "$newest_end"): ${detail:0:200}" && st[seen_end]=$newest_end
+      fi
+    fi
+
+    if [[ -n $running_start ]]; then
+      # stuck
+      if borg_running; then
+        st[no_borg_since]=''
+      else
+        app=1
+        if ! app_running; then
+          app=0
+          log "the run from $(pretty "$running_start") was cut off: starting Pika in the background"
+          start_app || log "starting Pika failed"
+        fi
+        [[ -n ${st[no_borg_since]:-} ]] || st[no_borg_since]=$NOW
+        if ((NOW - ${st[no_borg_since]} >= GRACE_MIN * 60)) &&
+          [[ ${st[stuck_reported]:-} != "$running_start" ]]; then
+          if ((app)); then
+            text="The backup from $(pretty "$running_start") isn't making progress. Pika Backup may be waiting for your password. Please open it."
+          else
+            text="The backup from $(pretty "$running_start") was cut off, and Pika starts no new one until you open it."
+          fi
+          warn "Backup stuck" "$text" && st[stuck_reported]=$running_start
+        fi
+      fi
+    else
+      st[no_borg_since]=''
+      # not started: only for disks, because Pika may wait for a better network connection
+      grace=$GRACE_MIN
+      ((interval > 1)) && grace=$SLOW_GRACE_MIN
+      due=$(($(to_epoch "$newest_end") + interval * 3600 + grace * 60))
+      report="$newest_end|${st[ready_since]}"   # once per connection of drive or power
+      if [[ $scheduled == true && $local_disk == true && ${st[not_started_reported]:-} != "$report" ]] &&
+        ((NOW >= due && NOW - ${st[ready_since]} >= grace * 60)) && ! borg_running; then
+        warn "Backup didn't start" "A backup is due and everything is connected, but Pika Backup hasn't started it. Last complete backup: $(pretty "$completed_end")." &&
+          st[not_started_reported]=$report
+      fi
+    fi
+  else
+    # No backup is expected now, so its failure isn't reported, also not later
+    st[ready_since]='' st[no_borg_since]='' st[seen_end]=$newest_end
+  fi
+
+  # overdue
+  limit=$((${OVERDUE_HOURS:-$((interval + 24))} * 3600))
+  completed=$(to_epoch "$completed_end")
+  if [[ $scheduled == true ]] && ((completed > 0 && NOW - completed >= limit)); then
+    if [[ ${st[overdue_for]:-} != "$completed_end" ]] || ((NOW - ${st[overdue_reported]:-0} >= 86400)); then
+      if ((!drive)); then
+        text="Connect the backup drive, and Pika Backup starts by itself."
+      elif ((!power_ok)); then
+        text="Connect the computer to power, and Pika Backup starts by itself."
+      else
+        text="Open Pika Backup to see why."
+      fi
+      warn "No backup for $(ago $((NOW - completed)))" "The last complete backup was on $(pretty "$completed_end"). $text" &&
+        st[overdue_for]=$completed_end st[overdue_reported]=$NOW
+    fi
+  fi
+
+  for key in "${!st[@]}"; do printf '%s=%s\n' "$key" "${st[$key]}"; done >"$state_file.tmp"
+  mv "$state_file.tmp" "$state_file"   # replaced in one step, so a crash can't leave half a file
+  unset st
+done <<<"$configs"

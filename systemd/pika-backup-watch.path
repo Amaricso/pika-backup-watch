@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Pika Backup when its history changes
+
+[Path]
+# distribution package
+PathChanged=%E/pika-backup/history.json
+# Flatpak
+PathChanged=%h/.var/app/org.gnome.World.PikaBackup/config/pika-backup/history.json
+
+[Install]
+WantedBy=default.target
